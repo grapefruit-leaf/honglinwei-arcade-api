@@ -1,4 +1,6 @@
-import type { BattleshipBoard } from '@honglinwei/arcade-core';
+import type { Account, BattleshipBoard, GameStatus, Reveal } from '@honglinwei/arcade-core';
+
+export type { GameStatus };
 
 export interface User {
   id: number;
@@ -13,7 +15,11 @@ export interface AppEnv {
   };
 }
 
-export type GameStatus = 'waiting' | 'playing' | 'finished';
+export interface Context {
+  user: User | null;
+  tokenHash: string | null;
+  service: boolean;
+}
 
 export interface Player {
   id: number | null;
@@ -21,7 +27,7 @@ export interface Player {
 }
 
 export interface CounterDocument {
-  _id: 'users' | 'games';
+  _id: 'users' | 'games' | 'liarsDiceGames' | 'chatMessages';
   seq: number;
 }
 
@@ -52,3 +58,21 @@ export interface GameDocument {
 }
 
 export type GameSummaryDocument = Omit<GameDocument, 'boards'>;
+
+export interface LiarsDiceGameDocument {
+  _id: number;
+  status: GameStatus;
+  players: Account[];
+  winner: number | null;
+  reveals: Reveal[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ChatMessageDocument {
+  _id: number;
+  userId: number;
+  username: string;
+  text: string;
+  createdAt: Date;
+}
