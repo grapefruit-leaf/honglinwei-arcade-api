@@ -2,12 +2,12 @@
   "name": "arcade-api",
   "version": "1.0.0",
   "private": true,
-  "description": "Hono backend for the Battleship game on my arcade site.",
+  "description": "Hono GraphQL backend for the Battleship and Liar's Dice games on my arcade site.",
   "license": "MIT",
   "author": "Honglin Wei",
   "type": "module",
   "engines": {
-    "node": ">=22.18"
+    "node": ">=22.18 <25"
   },
   "scripts": {
     "dev": "node --env-file-if-exists=.env --watch src/index.ts",
@@ -15,10 +15,11 @@
     "check": "tsc"
   },
   "dependencies": {
+    "@honglinwei/arcade-core": "^1.2.0",
     "@hono/node-server": "^2.1.8",
-    "@hono/zod-validator": "^0.9.1",
-    "@honglinwei/arcade-core": "^1.1.0",
     "bcrypt": "^6.0.0",
+    "graphql": "^17.1.0",
+    "graphql-yoga": "^6.2.0",
     "hono": "^4.13.19",
     "mongodb": "^7.8.0",
     "zod": "^4.1.0"

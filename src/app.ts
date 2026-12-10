@@ -1,8 +1,8 @@
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { logger } from 'hono/logger';
-import { auth, session } from './auth.ts';
-import { games } from './battleship/games.ts';
+import { isService, session } from './auth.ts';
+import { yoga } from './graphql.ts';
 import type { AppEnv } from './types.ts';
 
 export const app = new Hono<AppEnv>();
@@ -11,9 +11,14 @@ app.use(logger());
 
 app.get('/', (c) => c.json({ name: 'arcade-api', status: 'ok' }, 200));
 
-app.use('/api/*', session);
-app.route('/api/auth', auth);
-app.route('/api/games', games);
+app.use('/graphql', session);
+app.on(['GET', 'POST'], '/graphql', (c) =>
+  yoga.fetch(c.req.raw, {
+    user: c.get('user'),
+    tokenHash: c.get('tokenHash'),
+    service: isService(c.req.header('X-Service-Secret')),
+  }),
+);
 
 app.notFound((c) => c.json({ error: 'Not found' }, 404));
 

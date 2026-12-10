@@ -1,12 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import bcrypt from 'bcrypt';
-import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import { MongoServerError } from 'mongodb';
 import { z } from 'zod';
 import { db, nextId } from './db.ts';
-import type { AppEnv, User, UserDocument } from './types.ts';
-import { validate } from './validate.ts';
+import type { AppEnv, Context, User, UserDocument } from './types.ts';
+import { fail, parse, requiredEnv } from './validate.ts';
 
 const SALT_ROUNDS = 10;
 const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
@@ -31,7 +30,7 @@ function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
-function toUser(account: UserDocument): User {
+export function toUser(account: UserDocument): User {
   return { id: account._id, email: account.email, username: account.email.split('@')[0] };
 }
 
@@ -47,15 +46,23 @@ export const session = createMiddleware<AppEnv>(async (c, next) => {
   await next();
 });
 
-export const requireUser = createMiddleware<{ Variables: { user: User; tokenHash: string } }>(async (c, next) => {
-  if (!c.get('user')) return c.json({ error: 'Log in first' }, 401);
-  await next();
-});
+export function requireUser(context: Context): User {
+  if (!context.user) fail(401, 'Log in first');
+  return context.user;
+}
 
-export const auth = new Hono<AppEnv>();
+const serviceSecretHash = createHash('sha256').update(requiredEnv('SERVICE_SECRET')).digest();
 
-auth.post('/signup', validate('json', signupBody), async (c) => {
-  const { email, password } = c.req.valid('json');
+export function isService(secret: string | undefined): boolean {
+  return secret !== undefined && timingSafeEqual(createHash('sha256').update(secret).digest(), serviceSecretHash);
+}
+
+export function requireService(context: Context): void {
+  if (!context.service) fail(403, 'Only the realtime service can do this');
+}
+
+async function signup(_: unknown, args: unknown) {
+  const { email, password } = parse(signupBody, args);
   const account: UserDocument = {
     _id: await nextId('users'),
     email,
@@ -66,18 +73,18 @@ auth.post('/signup', validate('json', signupBody), async (c) => {
     await db.users.insertOne(account);
   } catch (error) {
     if (error instanceof MongoServerError && error.code === DUPLICATE_KEY_ERROR) {
-      return c.json({ error: 'An account with this email already exists' }, 409);
+      fail(409, 'An account with this email already exists');
     }
     throw error;
   }
-  return c.json({ user: toUser(account) }, 201);
-});
+  return toUser(account);
+}
 
-auth.post('/login', validate('json', loginBody), async (c) => {
-  const { email, password } = c.req.valid('json');
+async function login(_: unknown, args: unknown) {
+  const { email, password } = parse(loginBody, args);
   const account = await db.users.findOne({ email });
   if (!account || !(await bcrypt.compare(password, account.passwordHash))) {
-    return c.json({ error: 'Wrong email or password' }, 401);
+    fail(401, 'Wrong email or password');
   }
   const token = randomBytes(32).toString('base64url');
   await db.sessions.insertOne({
@@ -85,12 +92,43 @@ auth.post('/login', validate('json', loginBody), async (c) => {
     userId: account._id,
     expiresAt: new Date(Date.now() + SESSION_LIFETIME_MS),
   });
-  return c.json({ token, user: toUser(account) }, 200);
-});
+  return { token, user: toUser(account) };
+}
 
-auth.post('/logout', requireUser, async (c) => {
-  await db.sessions.deleteOne({ _id: c.get('tokenHash') });
-  return c.json({ message: 'Logged out' }, 200);
-});
+async function logout(_: unknown, __: unknown, { tokenHash }: Context) {
+  if (!tokenHash) fail(401, 'Log in first');
+  await db.sessions.deleteOne({ _id: tokenHash });
+  return true;
+}
 
-auth.get('/me', requireUser, (c) => c.json({ user: c.get('user') }, 200));
+const me = (_: unknown, __: unknown, context: Context) => requireUser(context);
+
+export const authTypeDefs = /* GraphQL */ `
+  "username is the part of the email before the @."
+  type User {
+    id: Int!
+    email: String!
+    username: String!
+  }
+
+  type Session {
+    token: String!
+    user: User!
+  }
+
+  extend type Query {
+    me: User!
+  }
+
+  extend type Mutation {
+    signup(email: String!, password: String!): User!
+    "Send the token back as Authorization: Bearer <token>. It lasts 7 days."
+    login(email: String!, password: String!): Session!
+    logout: Boolean!
+  }
+`;
+
+export const authResolvers = {
+  Query: { me },
+  Mutation: { signup, login, logout },
+};

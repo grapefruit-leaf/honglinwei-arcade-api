@@ -8,24 +8,16 @@ import {
   shipAt,
   updateBoard,
 } from '@honglinwei/arcade-core';
-import { Hono } from 'hono';
 import type { Filter, Sort } from 'mongodb';
 import { z } from 'zod';
 import { requireUser } from '../auth.ts';
 import { db, nextId } from '../db.ts';
-import type { AppEnv, GameDocument, GameStatus, GameSummaryDocument, Player } from '../types.ts';
-import { validate } from '../validate.ts';
+import type { Context, GameDocument, GameStatus, GameSummaryDocument, Player } from '../types.ts';
+import { fail, gameParams, parse } from '../validate.ts';
 import { chooseShot } from './ai.ts';
 
 const AI_PLAYER: Player = { id: null, username: 'Computer' };
 const LIST_LIMIT = 20;
-
-const gameParams = z.object({
-  id: z.coerce
-    .number({ error: 'Game ids are whole numbers' })
-    .int('Game ids are whole numbers')
-    .min(1, 'Game ids start at 1'),
-});
 
 const newGameBody = z.object({
   opponent: z.enum(['human', 'ai'], { error: 'opponent must be "human" or "ai"' }).default('human'),
@@ -50,8 +42,8 @@ function toSummary(game: GameSummaryDocument) {
     players: game.players,
     turn: game.turn,
     winner: game.winner,
-    createdAt: game.createdAt,
-    updatedAt: game.updatedAt,
+    createdAt: game.createdAt.toISOString(),
+    updatedAt: game.updatedAt.toISOString(),
   };
 }
 
@@ -73,29 +65,24 @@ function findSummaries(filter: Filter<GameDocument>, sort: Sort, limit = 0): Pro
   return db.games.find<GameSummaryDocument>(filter, { projection: { boards: 0 }, sort, limit }).toArray();
 }
 
-export const games = new Hono<AppEnv>();
-
-games.get('/', async (c) => {
-  const userId = c.get('user')?.id;
+async function battleshipGames(_: unknown, __: unknown, { user }: Context) {
+  const userId = user?.id;
   const notMine: Filter<GameDocument> = userId === undefined ? {} : { 'players.id': { $ne: userId } };
   const [waiting, mine, finished] = await Promise.all([
     findSummaries({ status: 'waiting', ...notMine }, { createdAt: -1 }, LIST_LIMIT),
     userId === undefined ? [] : findSummaries({ 'players.id': userId }, { updatedAt: -1 }),
     findSummaries({ status: 'finished', ...notMine }, { updatedAt: -1 }, LIST_LIMIT),
   ]);
-  return c.json(
-    {
-      waiting: waiting.map(toSummary),
-      mine: mine.map(toSummary),
-      finished: finished.map(toSummary),
-    },
-    200,
-  );
-});
+  return {
+    waiting: waiting.map(toSummary),
+    mine: mine.map(toSummary),
+    finished: finished.map(toSummary),
+  };
+}
 
-games.post('/', requireUser, validate('json', newGameBody), async (c) => {
-  const user = c.get('user');
-  const ai = c.req.valid('json').opponent === 'ai';
+async function createBattleshipGame(_: unknown, args: unknown, context: Context) {
+  const user = requireUser(context);
+  const ai = parse(newGameBody, args).opponent === 'ai';
   const creator: Player = { id: user.id, username: user.username };
   const now = new Date();
   const game: GameDocument = {
@@ -111,29 +98,28 @@ games.post('/', requireUser, validate('json', newGameBody), async (c) => {
     updatedAt: now,
   };
   await db.games.insertOne(game);
-  return c.json({ game: toGame(game, user.id) }, 201);
-});
+  return toGame(game, user.id);
+}
 
-games.get('/:id', validate('param', gameParams), async (c) => {
-  const user = c.get('user');
-  const game = await db.games.findOne({ _id: c.req.valid('param').id });
-  if (!game) return c.json({ error: 'Game not found' }, 404);
+async function battleshipGame(_: unknown, args: unknown, { user }: Context) {
+  const game = await db.games.findOne({ _id: parse(gameParams, args).id });
+  if (!game) fail(404, 'Game not found');
   if (game.status !== 'finished') {
-    if (!user) return c.json({ error: 'Log in to see a game before it is over' }, 401);
+    if (!user) fail(401, 'Log in to see a game before it is over');
     if (game.status === 'playing' && seatOf(game, user.id) === -1) {
-      return c.json({ error: 'Only the two players can see a game in progress' }, 403);
+      fail(403, 'Only the two players can see a game in progress');
     }
   }
-  return c.json({ game: toGame(game, user?.id) }, 200);
-});
+  return toGame(game, user?.id);
+}
 
-games.post('/:id/players', requireUser, validate('param', gameParams), async (c) => {
-  const user = c.get('user');
-  const { id } = c.req.valid('param');
+async function joinBattleshipGame(_: unknown, args: unknown, context: Context) {
+  const user = requireUser(context);
+  const { id } = parse(gameParams, args);
   const game = await db.games.findOne({ _id: id });
-  if (!game) return c.json({ error: 'Game not found' }, 404);
-  if (game.players[0].id === user.id) return c.json({ error: 'You can’t join your own game' }, 409);
-  if (game.status !== 'waiting') return c.json({ error: 'This game already has two players' }, 409);
+  if (!game) fail(404, 'Game not found');
+  if (game.players[0].id === user.id) fail(409, 'You can’t join your own game');
+  if (game.status !== 'waiting') fail(409, 'This game already has two players');
   const joined = await db.games.findOneAndUpdate(
     { _id: id, status: 'waiting' },
     {
@@ -143,25 +129,25 @@ games.post('/:id/players', requireUser, validate('param', gameParams), async (c)
     },
     { returnDocument: 'after' },
   );
-  if (!joined) return c.json({ error: 'This game already has two players' }, 409);
-  return c.json({ game: toGame(joined, user.id) }, 201);
-});
+  if (!joined) fail(409, 'This game already has two players');
+  return toGame(joined, user.id);
+}
 
-games.post('/:id/shots', requireUser, validate('param', gameParams), validate('json', shotBody), async (c) => {
-  const user = c.get('user');
-  const { id } = c.req.valid('param');
-  const { x, y } = c.req.valid('json');
+async function fireShot(_: unknown, args: unknown, context: Context) {
+  const user = requireUser(context);
+  const { id } = parse(gameParams, args);
+  const { x, y } = parse(shotBody, args);
   const game = await db.games.findOne({ _id: id });
-  if (!game) return c.json({ error: 'Game not found' }, 404);
+  if (!game) fail(404, 'Game not found');
   const seat = seatOf(game, user.id);
-  if (seat === -1) return c.json({ error: 'Only the two players can fire in this game' }, 403);
-  if (game.status === 'waiting') return c.json({ error: 'The game starts when a second player joins' }, 409);
-  if (game.status === 'finished') return c.json({ error: 'This game is over' }, 409);
-  if (game.turn !== seat) return c.json({ error: 'It’s not your turn' }, 409);
+  if (seat === -1) fail(403, 'Only the two players can fire in this game');
+  if (game.status === 'waiting') fail(409, 'The game starts when a second player joins');
+  if (game.status === 'finished') fail(409, 'This game is over');
+  if (game.turn !== seat) fail(409, 'It’s not your turn');
 
   const opponent = 1 - seat;
   const boards = [...game.boards];
-  if (!isValidShot(boards[opponent], x, y)) return c.json({ error: 'You already fired at that square' }, 409);
+  if (!isValidShot(boards[opponent], x, y)) fail(409, 'You already fired at that square');
 
   boards[opponent] = updateBoard(boards[opponent], x, y);
   let status: GameStatus = 'playing';
@@ -187,9 +173,89 @@ games.post('/:id/shots', requireUser, validate('param', gameParams), validate('j
     { $set: { boards, status, turn, winner, updatedAt: new Date() }, $inc: { version: 1 } },
     { returnDocument: 'after' },
   );
-  if (!updated) return c.json({ error: 'The game changed before your shot landed. Reload and try again.' }, 409);
+  if (!updated) fail(409, 'The game changed before your shot landed. Reload and try again.');
 
   const ship = shipAt(boards[opponent], x, y);
   const shot = { x, y, hit: ship !== undefined, sunk: ship && isSunk(boards[opponent], ship) ? ship.name : null };
-  return c.json({ shot, game: toGame(updated, user.id) }, 201);
-});
+  return { shot, game: toGame(updated, user.id) };
+}
+
+export const battleshipTypeDefs = /* GraphQL */ `
+  type Coordinate {
+    x: Int!
+    y: Int!
+  }
+
+  type Ship {
+    name: String!
+    cells: [Coordinate!]!
+  }
+
+  type Shot {
+    x: Int!
+    y: Int!
+    hit: Boolean!
+  }
+
+  "x is the column and y the row, 0 to 9."
+  type Board {
+    ships: [Ship!]!
+    shots: [Shot!]!
+  }
+
+  "id is null for the computer. board is null where you may not see it."
+  type BattleshipPlayer {
+    id: Int
+    username: String!
+    board: Board
+  }
+
+  "players are in seat order (seat 0 created the game), and turn and winner are seats."
+  type BattleshipGame {
+    id: Int!
+    status: GameStatus!
+    ai: Boolean!
+    players: [BattleshipPlayer!]!
+    turn: Int
+    winner: Int
+    createdAt: String!
+    updatedAt: String!
+  }
+
+  "The lobby: games waiting for a second player (not yours), every game you play in, and recently finished games."
+  type BattleshipGames {
+    waiting: [BattleshipGame!]!
+    mine: [BattleshipGame!]!
+    finished: [BattleshipGame!]!
+  }
+
+  type ShotResult {
+    x: Int!
+    y: Int!
+    hit: Boolean!
+    sunk: String
+  }
+
+  type FireResult {
+    shot: ShotResult!
+    game: BattleshipGame!
+  }
+
+  extend type Query {
+    battleshipGames: BattleshipGames!
+    battleshipGame(id: ID!): BattleshipGame!
+  }
+
+  extend type Mutation {
+    "opponent is human (the default) or ai. With ai the computer joins right away and the game starts."
+    createBattleshipGame(opponent: String): BattleshipGame!
+    joinBattleshipGame(id: ID!): BattleshipGame!
+    "Against the computer, it fires back in the same request."
+    fireShot(id: ID!, x: Int!, y: Int!): FireResult!
+  }
+`;
+
+export const battleshipResolvers = {
+  Query: { battleshipGames, battleshipGame },
+  Mutation: { createBattleshipGame, joinBattleshipGame, fireShot },
+};
